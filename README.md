@@ -17,6 +17,8 @@
 
 ## Mac 桌面版
 
+设计取舍、模块分工、盈亏对账示例和回退步骤见[币安持仓桌面版重构记录](docs/币安持仓桌面版重构.md)。
+
 安装 Xcode Command Line Tools、rustup 和已配置只读账户的 `binance-cli`。首次构建需联网获取 Rust 工具链、Rune 和其他依赖。
 
 ```bash
