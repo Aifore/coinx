@@ -1,0 +1,25 @@
+#!/bin/sh
+set -eu
+
+case "$*" in
+  "simple-earn get-flexible-product-position --current 1 --size 100")
+    echo '{"total":"2","rows":[{"asset":"BTC"}]}' ;;
+  "simple-earn get-flexible-product-position --current 2 --size 100")
+    echo '{"total":2,"rows":[{"asset":"ETH"}]}' ;;
+  "simple-earn get-locked-product-position "*)
+    echo '{"total":2,"rows":[]}' ;;
+  "futures-usds mark-price-kline-candlestick-data "*)
+    echo '[[0,"12"]]' ;;
+  "spot ticker-trading-day --symbols BTCUSDT --symbols ETHUSDT --time-zone 0:00")
+    echo '[{"symbol":"BTCUSDT","openTime":0,"openPrice":"12","lastPrice":"15"}]' ;;
+  "spot ticker-trading-day --symbols BTCUSDT --symbols LIMITUSDT "*)
+    echo '{"code":-1003}' ;;
+  "spot ticker-trading-day --symbols BTCUSDT --symbols MISSUSDT "*)
+    echo '{"code":-1121}' ;;
+  "spot ticker-trading-day --symbol RETRYUSDT "*)
+    echo 'error sending request https://example/429?signature=secret' >&2
+    exit 1 ;;
+  "spot ticker-trading-day --symbol "*)
+    echo "{\"symbol\":\"$4\",\"openTime\":0,\"openPrice\":\"12\",\"lastPrice\":\"20\"}" ;;
+  *) exit 1 ;;
+esac

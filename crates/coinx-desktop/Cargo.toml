@@ -1,0 +1,19 @@
+[package]
+name = "coinx-desktop"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+rune = { git = "https://github.com/anomalyco/rune", rev = "0762f0724dee1661040455f44d7d7178e71410d8", default-features = false, features = ["desktop-shell", "accessibility", "embedded-fonts", "metal-backend", "macos-standard-menus", "cpu-boot"] }
+chrono = "0.4"
+rust_decimal = { version = "1", default-features = false, features = ["std"] }
+coinx-binance = { path = "../coinx-binance" }
+coinx-core = { path = "../coinx-core" }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSEvent"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSUserDefaults", "NSString"] }
+
+[features]
+preview = ["rune/devtools", "rune/png"]

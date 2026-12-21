@@ -13,6 +13,31 @@
 | `币圈研报/` | 加密市场研究报告、每日行情复盘、数据与图表 |
 | `A股研报/` | A 股红利股研究与分红复投回测 |
 | `scripts/binance/` | 币安只读持仓报告与 Mac 菜单栏盈亏工具，见[该目录 README](scripts/binance/README.md) |
+| `crates/` | Rust + Rune 桌面版，分为只读采集、资产计算和 macOS 界面 |
+
+## Mac 桌面版
+
+安装 Xcode Command Line Tools、rustup 和已配置只读账户的 `binance-cli`。首次构建需联网获取 Rust 工具链、Rune 和其他依赖。
+
+```bash
+rustup toolchain install 1.99.1 --profile minimal --component clippy,rustfmt
+make desktop
+```
+
+`make app` 只构建并在本机签名，生成 `target/Coinx.app`。可直接双击或拖入「应用程序」。桌面端从 PATH、`~/.cargo/bin`、`/opt/homebrew/bin`、`/usr/local/bin` 查找 `binance-cli`，无需 Python。只保存刷新频率和顶栏模式，持仓快照留在内存。
+
+- 左键点击顶栏打开窗口，⌥ 点击切换今日盈亏和 BTC 行情。右键查看总资产、进入明细、调整刷新频率或退出。
+- 关闭窗口后菜单栏继续刷新。⌘R 手动刷新，⌘Q 退出。合约表格较宽时，横向滚动查看，首列固定。
+- 数据不全时查看「数据缺口」或「上次完整数据」。今日估算从 UTC 00:00 起算，沿用[报告的覆盖范围与忽略规则](scripts/binance/README.md#报告边界)。
+- `make binance` 和 `make binance-bar` 保留原来的 Python 入口。新旧菜单栏各自刷新，建议只运行一个。旧版的偏好设置与新版独立。
+
+开发验证使用项目指定的 Rust 工具链。离线回放使用模拟 CLI，不读取真实账户。
+
+```bash
+export PATH="$(dirname "$(rustup which rustc)"):$PATH"
+cargo test --locked --workspace
+cargo run --locked -p coinx-desktop --features preview
+```
 
 ## 研报索引
 

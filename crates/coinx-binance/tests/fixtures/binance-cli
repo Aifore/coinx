@@ -1,0 +1,36 @@
+#!/bin/sh
+set -eu
+
+case "$*" in
+  "spot get-account "*)
+    echo '{"balances":[{"asset":"BTC","free":"0.001","locked":"0.001"},{"asset":"ETH","free":"0.1","locked":"0"},{"asset":"EFI","free":"5","locked":"0"}]}' ;;
+  "wallet query-user-wallet-balance "*)
+    echo '[{"walletName":"Trading Bots","balance":"30"},{"walletName":"Spot","balance":"460"}]' ;;
+  "wallet funding-wallet")
+    echo '[{"asset":"USDT","free":"1","locked":"2","freeze":"3","withdrawing":"4"}]' ;;
+  "simple-earn get-flexible-product-position "*)
+    echo '{"rows":[{"asset":"USDT","totalAmount":"50"}],"total":1}' ;;
+  "simple-earn get-locked-product-position "*)
+    echo '{"rows":[{"asset":"USDT","amount":"25"}],"total":1}' ;;
+  "futures-usds account-information-v3")
+    echo '{"assets":[{"asset":"USDT","marginBalance":"220"}]}' ;;
+  "futures-usds position-information-v3")
+    echo '[{"symbol":"ETHUSDT","positionSide":"SHORT","positionAmt":"0.2","entryPrice":"2200","markPrice":"2100","marginAsset":"USDT","positionInitialMargin":"100","unRealizedProfit":"20"}]' ;;
+  "futures-usds mark-price-kline-candlestick-data "*)
+    echo '[[1735689600000,"2000"]]' ;;
+  "futures-usds get-income-history "*)
+    echo '[{"asset":"USDT","income":"-0.15"}]' ;;
+  "futures-coin account-information")
+    echo '{"assets":[{"asset":"BTC","marginBalance":"0.012","walletBalance":"0.01"}],"positions":[{"symbol":"BTCUSD_PERP","positionInitialMargin":"0.001"}]}' ;;
+  "futures-coin position-information")
+    echo '[{"symbol":"BTCUSD_PERP","positionAmt":"10","entryPrice":"100000","markPrice":"125000","unrealizedProfit":"0.002"}]' ;;
+  "futures-coin exchange-information")
+    echo '{"symbols":[{"symbol":"BTCUSD_PERP","marginAsset":"BTC","contractSize":100}]}' ;;
+  "futures-coin mark-price-kline-candlestick-data "*)
+    echo '[[1735689600000,"100000"]]' ;;
+  "request --signed GET https://dapi.binance.com/dapi/v1/income "*)
+    echo '[{"asset":"BTC","income":"0.00001"}]' ;;
+  "spot ticker-trading-day "*)
+    echo '[{"symbol":"ETHUSDT","lastPrice":"2100","openPrice":"2000","openTime":1735689600000},{"symbol":"BTCUSDT","lastPrice":"125000","openPrice":"100000","openTime":1735689600000}]' ;;
+  *) exit 1 ;;
+esac

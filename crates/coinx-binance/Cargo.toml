@@ -1,0 +1,11 @@
+[package]
+name = "coinx-binance"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[dependencies]
+coinx-core = { path = "../coinx-core" }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+serde_json = { version = "1", features = ["arbitrary_precision"] }
+tokio = { version = "1", features = ["io-util", "process", "rt", "time"] }
