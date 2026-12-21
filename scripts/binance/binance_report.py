@@ -796,11 +796,14 @@ def core_data_missing(data):
     return all(data[key] is None for key in ("spot", "positions", "usds"))
 
 
+POSITION_TOTALS = ("notional", "margin", "pnl", "day")
+
+
 def daily_breakdown(data, market):
-    def named(rows, name, failed):
-        # 查询失败用一行 None 占位，让合计自动变为未取得，而不是被当成 0
+    def named(rows, name, failed, unknown=POSITION_TOTALS):
+        # 查询失败用 None 占位，只让受影响的合计列变为未取得，而不是被当成 0
         if rows is None:
-            return [dict(name=failed, day=None, failed=True)]
+            return [{"name": failed, **dict.fromkeys(unknown)}]
         return [dict(row, name=name(row)) for row in rows]
 
     def position_name(row):
@@ -808,7 +811,9 @@ def daily_breakdown(data, market):
         symbol = row["symbol"].removesuffix("USDT").removesuffix("_PERP")
         return f"{symbol} {row['side']}"
 
-    spot = named(spot_rows(data, market), lambda r: r["asset"], "现货未取得")
+    spot = named(
+        spot_rows(data, market), lambda r: r["asset"], "现货未取得", ("value", "day")
+    )
     contract = [
         *named(futures_rows(data, market), position_name, "U 本位持仓未取得"),
         *(
@@ -821,6 +826,7 @@ def daily_breakdown(data, market):
             coin_asset_rows(data, market),
             lambda r: f"{r['asset']} 抵押",
             "币本位钱包未取得",
+            ("day",),
         ),
     ]
     funding = total(funding_fee(data, market, key) for key in ("u_fees", "c_fees"))
@@ -860,11 +866,7 @@ def overview(data, market):
 
 
 def column_totals(rows, keys):
-    failed = any(row.get("failed") for row in rows)
-    return {
-        key: None if failed else total(row[key] for row in rows if key in row)
-        for key in keys
-    }
+    return {key: total(row[key] for row in rows if key in row) for key in keys}
 
 
 def spot_summary(rows):
@@ -874,7 +876,7 @@ def spot_summary(rows):
 
 
 def contract_summary(rows, funding=ZERO):
-    summary = column_totals(rows, ("notional", "margin", "pnl", "day"))
+    summary = column_totals(rows, POSITION_TOTALS)
     return dict(
         summary,
         name="合计",

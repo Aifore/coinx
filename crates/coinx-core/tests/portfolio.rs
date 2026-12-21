@@ -104,6 +104,26 @@ fn long_short_inverse_and_funding_use_their_own_units() {
 }
 
 #[test]
+fn coin_wallet_failure_only_hides_contract_day() {
+    let (mut data, mut market) = fixture();
+    data["coin"] = Value::Null;
+    data["positions"] = json!([{
+        "symbol":"BTCUSDT", "positionSide":"SHORT", "positionAmt":"2",
+        "notional":"-220", "entryPrice":"90", "markPrice":"110", "marginAsset":"USDT",
+        "unRealizedProfit":"-40", "positionInitialMargin":"8"
+    }]);
+    market["futures-usds:BTCUSDT"] = json!([[0, "100"]]);
+    let contract = calculate(&data, &market).contract;
+
+    assert_eq!(contract.summary.notional, Some(220.into()));
+    assert_eq!(contract.summary.margin, Some(8.into()));
+    assert_eq!(contract.summary.pnl, Some((-40).into()));
+    assert_eq!(contract.summary.roi, Some((-500).into()));
+    assert_eq!(contract.summary.day, None);
+    assert_eq!(contract.rows.last().unwrap().name, "币本位钱包未取得");
+}
+
+#[test]
 fn missing_values_never_turn_into_zero_balances() {
     let (mut data, market) = fixture();
     let empty = calculate(&data, &market);

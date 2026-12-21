@@ -320,6 +320,11 @@ fn contracts(data: &Value, market: &Value) -> Group {
         name: "合计".into(),
         ..Row::default()
     };
+    summary.notional = total(rows.iter().map(|r| r.notional));
+    summary.margin = total(rows.iter().map(|r| r.margin));
+    summary.pnl = total(rows.iter().map(|r| r.pnl));
+    summary.roi = percent(summary.pnl, summary.margin);
+
     let Some(collateral) = data["coin"]["assets"].as_array() else {
         rows.push(Row {
             name: "币本位钱包未取得".into(),
@@ -327,11 +332,6 @@ fn contracts(data: &Value, market: &Value) -> Group {
         });
         return Group { rows, summary };
     };
-
-    summary.notional = total(rows.iter().map(|r| r.notional));
-    summary.margin = total(rows.iter().map(|r| r.margin));
-    summary.pnl = total(rows.iter().map(|r| r.pnl));
-    summary.roi = percent(summary.pnl, summary.margin);
 
     for holding in collateral {
         let asset = holding["asset"].as_str().unwrap_or_default();

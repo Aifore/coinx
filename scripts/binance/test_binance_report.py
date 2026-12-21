@@ -288,7 +288,16 @@ class ReportTest(unittest.TestCase):
         self.assertEqual(summary["value"], Decimal(220))
         self.assertEqual(summary["change"], Decimal(10))
         self.assertEqual(
-            contract, [dict(name="U 本位持仓未取得", day=None, failed=True)]
+            contract,
+            [
+                dict(
+                    name="U 本位持仓未取得",
+                    notional=None,
+                    margin=None,
+                    pnl=None,
+                    day=None,
+                )
+            ],
         )
         self.assertEqual(funding, Decimal("0.5"))
         data.update(
@@ -300,6 +309,36 @@ class ReportTest(unittest.TestCase):
         summary = contract_summary(contract, funding)
         self.assertIsNone(summary["day"])
         self.assertIsNone(summary["notional"])
+
+    def test_coin_wallet_failure_only_hides_contract_day(self):
+        data = dict(
+            spot={"balances": []},
+            positions=[
+                dict(
+                    symbol="BTCUSDT",
+                    positionSide="SHORT",
+                    positionAmt="2",
+                    notional="-220",
+                    entryPrice="90",
+                    markPrice="110",
+                    marginAsset="USDT",
+                    unRealizedProfit="-40",
+                    positionInitialMargin="8",
+                )
+            ],
+            coin=None,
+            coin_positions=[],
+            u_fees=[],
+            c_fees=[],
+        )
+        market = {"USDT": {"lastPrice": "1"}, "futures-usds:BTCUSDT": [[0, "100"]]}
+        _, contract, funding = daily_breakdown(data, market)
+        summary = contract_summary(contract, funding)
+        self.assertEqual(contract[-1]["name"], "币本位钱包未取得")
+        self.assertEqual(summary["notional"], Decimal(220))
+        self.assertEqual(summary["pnl"], Decimal(-40))
+        self.assertEqual(summary["roi"], Decimal(-500))
+        self.assertIsNone(summary["day"])
 
     def test_coin_margin_collateral_stays_out_of_spot(self):
         data = dict(
