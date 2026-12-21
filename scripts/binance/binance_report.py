@@ -1,5 +1,7 @@
 import argparse
 import json
+import logging
+import random
 import re
 import shutil
 import subprocess
@@ -130,14 +132,63 @@ def utc_start(now):
     return now.astimezone(UTC).replace(hour=0, minute=0, second=0, microsecond=0)
 
 
+class QueryError(ValueError):
+    """可安全展示的查询错误，不携带 CLI 原始输出。"""
+
+
+class InvalidSymbol(QueryError):
+    pass
+
+
+def cli_failure(stderr):
+    # 签名 URL 里的随机数字不能用于判断 HTTP 状态，也不能写进日志。
+    message = stderr.lower().split("https://", 1)[0].split("?", 1)[0]
+    if (
+        "invalid symbol" in message
+        or "illegal characters found in parameter 'symbols'" in message
+    ):
+        raise InvalidSymbol("交易对或批量参数无效")
+    if re.search(r"too many requests|rate limit|ip banned|\b(429|418|1003)\b", message):
+        raise QueryError("请求受限，稍后再试")
+    if re.search(
+        r"invalid api|signature for this request|unauthorized|forbidden|\b(401|403|2015|1022)\b",
+        message,
+    ):
+        raise QueryError("鉴权或权限错误")
+    if "recvwindow" in message or "-1021" in message:
+        return "请求时间戳超窗"
+    if re.search(
+        r"\b(500|502|503|504)\b|bad gateway|service unavailable|internal server error",
+        message,
+    ):
+        return "服务暂时不可用"
+    if re.search(
+        r"error sending request|timeout|timed out|connection|fetch|unexpected eof|broken pipe|dns|error decoding response",
+        message,
+    ):
+        return "网络请求失败"
+    raise QueryError("CLI 查询失败")
+
+
 class Binance:
     def __init__(self, executable, timeout=20):
         self.executable = executable
         self.timeout = timeout
+        self.deadline = None
+        self.openings = {}
+        self.opening_day = None
+
+    def remaining(self):
+        if self.deadline is None:
+            return self.timeout
+        remaining = self.deadline - time.monotonic()
+        if remaining <= 0:
+            raise QueryError("本轮刷新超时")
+        return min(self.timeout, remaining)
 
     def call(self, group, command, **params):
         if (group, command) not in READ_ONLY:
-            raise ValueError("拒绝非白名单命令")
+            raise QueryError("拒绝非白名单命令")
         if group == "request":
             # 原始请求只读 GET，参数沿用接口的驼峰命名
             args = [self.executable, "request", "--signed", "GET", command]
@@ -149,50 +200,59 @@ class Binance:
         else:
             args = [self.executable, group, command]
             for key, value in params.items():
-                args.extend([f"--{key.replace('_', '-')}", str(value)])
-        for attempt in range(2):
+                # CLI 的 --symbols 需要为每个交易对重复传参。
+                for item in value if key == "symbols" else [value]:
+                    args.extend([f"--{key.replace('_', '-')}", str(item)])
+
+        for attempt in range(3):
             try:
                 process = subprocess.run(
                     args,
                     stdin=subprocess.DEVNULL,
                     capture_output=True,
                     text=True,
-                    timeout=self.timeout,
+                    timeout=self.remaining(),
                     check=False,
                 )
                 if process.returncode:
-                    transient = any(
-                        word in process.stderr.lower()
-                        for word in (
-                            "timeout",
-                            "timed out",
-                            "recvwindow",
-                            "502",
-                            "503",
-                            "connection",
-                            "fetch",
-                        )
-                    )
-                    if transient and attempt == 0:
-                        time.sleep(0.3)
-                        continue
-                    # CLI errors can contain signed URLs; never echo raw stderr.
-                    raise ValueError(f"CLI 查询失败（退出码 {process.returncode}）")
-                data = json.loads(process.stdout)
-                if (
-                    isinstance(data, dict)
-                    and "code" in data
-                    and str(data["code"]) not in {"0", "200"}
-                ):
-                    raise ValueError(f"接口错误码 {data['code']}")
-                return data
+                    reason = cli_failure(process.stderr)
+                else:
+                    data = json.loads(process.stdout)
+                    if not isinstance(data, dict) or "code" not in data:
+                        return data
+                    code = str(data["code"])
+                    if code in {"0", "200"}:
+                        return data
+                    if code == "-1121":
+                        raise InvalidSymbol("交易对无效")
+                    if not re.fullmatch(r"-?\d{1,6}", code):
+                        raise QueryError("接口错误码异常")
+                    reason = f"接口错误码 {code}"
+                    if code not in {
+                        "-1000",
+                        "-1001",
+                        "-1007",
+                        "-1008",
+                        "-1021",
+                        "500",
+                        "502",
+                        "503",
+                        "504",
+                    }:
+                        raise QueryError(reason)
             except subprocess.TimeoutExpired:
-                if attempt:
-                    raise ValueError(
-                        f"请求超时（每次 {self.timeout} 秒，已重试一次）"
-                    ) from None
+                reason = "请求超时"
             except json.JSONDecodeError:
-                raise ValueError("接口未返回有效 JSON") from None
+                reason = "接口未返回有效 JSON"
+
+            label = command if group != "request" else "coin-income"
+            logging.getLogger(__name__).info(
+                "%s 第%d次失败 %s", label, attempt + 1, reason
+            )
+            if attempt == 2:
+                raise QueryError(f"{reason}（已重试两次）")
+            delay = (0.3, 1.0)[attempt] + random.uniform(0, 0.2)
+            time.sleep(min(delay, self.remaining()))
 
     def paged(self, group, command, **params):
         rows = []
@@ -205,24 +265,29 @@ class Binance:
                 batch = self.call(group, command, page=page, limit=1000, **params)
                 done = len(batch) < 1000
             if not isinstance(batch, list):
-                raise ValueError("分页响应结构异常")
+                raise QueryError("分页响应结构异常")
             rows.extend(batch)
             if done:
                 return rows
             if not batch:
                 break
-        raise ValueError("分页未完成，不使用不完整余额或流水")
+        raise QueryError("分页未完成，不使用不完整余额或流水")
 
 
 def parallel(jobs, warnings):
     def run(job):
         key, function = job
         try:
-            return key, function(), None
+            value = function()
+            if value is None:
+                raise QueryError("接口返回空值")
+            return key, value, None
         except (ValueError, KeyError, TypeError, OSError) as error:
             detail = (
-                str(error) if isinstance(error, ValueError) else type(error).__name__
+                str(error) if isinstance(error, QueryError) else type(error).__name__
             )
+            label = key.split(":", 1)[0] if ":" in key or key.islower() else "ticker"
+            logging.getLogger(__name__).info("%s 查询失败 %s", label, detail)
             return key, None, f"{key}：{detail}"
 
     result = {}
@@ -234,9 +299,60 @@ def parallel(jobs, warnings):
     return result
 
 
-def collect(client, now, warnings):
-    day = int(utc_start(now).timestamp() * 1000)
-    end = int(now.timestamp() * 1000)
+def valid_ticker(ticker, day):
+    return (
+        isinstance(ticker, dict)
+        and ticker.get("openTime") == day
+        and (number(ticker.get("lastPrice")) or ZERO) > ZERO
+        and (number(ticker.get("openPrice")) or ZERO) > ZERO
+    )
+
+
+def batch_tickers(client, assets, day):
+    try:
+        rows = client.call(
+            "spot",
+            "ticker-trading-day",
+            symbols=[f"{asset}USDT" for asset in assets],
+            time_zone="0:00",
+        )
+    except InvalidSymbol:
+        # 单个无效交易对会使整批被拒绝，交给下一阶段逐个查询。
+        return {}
+    if not isinstance(rows, list):
+        return {}
+    return {
+        row["symbol"]: row
+        for row in rows
+        if valid_ticker(row, day) and isinstance(row.get("symbol"), str)
+    }
+
+
+def account_result(key, result):
+    field = {"spot": "balances", "coin": "assets", "usds": "assets"}.get(key)
+    if field and not isinstance(result, dict):
+        raise QueryError("账户响应结构异常")
+    rows = result.get(field) if field else result
+    if not isinstance(rows, list):
+        raise QueryError("账户响应结构异常")
+    for row in rows:
+        if not isinstance(row, dict):
+            raise QueryError("账户明细结构异常")
+        if key in {"positions", "coin_positions"}:
+            if (
+                not isinstance(row.get("symbol"), str)
+                or not row["symbol"]
+                or number(row.get("positionAmt")) is None
+            ):
+                raise QueryError("持仓字段缺失")
+        elif key not in {"wallets", "orders"} and (
+            not isinstance(row.get("asset"), str) or not row["asset"]
+        ):
+            raise QueryError("币种字段缺失")
+    return result
+
+
+def collect_accounts(client, day, end, warnings, menubar):
     commands = {
         "spot": ("spot", "get-account", {"omit_zero_balances": "true"}),
         "orders": ("spot", "get-open-orders", {}),
@@ -247,6 +363,8 @@ def collect(client, now, warnings):
         "funding": ("wallet", "funding-wallet", {}),
         "wallets": ("wallet", "query-user-wallet-balance", {"quote_asset": "USDT"}),
     }
+    if menubar:
+        del commands["orders"]
     jobs = {
         key: lambda args=args: client.call(args[0], args[1], **args[2])
         for key, args in commands.items()
@@ -268,8 +386,24 @@ def collect(client, now, warnings):
             start_time=day,
             end_time=end,
         )
-    data = parallel(jobs, warnings)
+    return parallel(
+        {
+            key: lambda key=key, job=job: account_result(key, job())
+            for key, job in jobs.items()
+        },
+        warnings,
+    )
 
+
+def collect(client, now, warnings, *, menubar=False):
+    day = int(utc_start(now).timestamp() * 1000)
+    end = int(now.timestamp() * 1000)
+    data = collect_accounts(client, day, end, warnings, menubar)
+    market = collect_market(client, day, data, warnings)
+    return data, market
+
+
+def market_assets(data):
     # 不持有 BTC 也取行情，供菜单栏顶部切换显示 BTC 价格
     assets = {"USDT", "BTC"}
     for rows in (
@@ -292,7 +426,17 @@ def collect(client, now, warnings):
         data.get("c_fees") or [],
     ):
         assets.update(row["asset"] for row in rows)
+
+    return assets
+
+
+def collect_market(client, day, data, warnings):
+    assets = market_assets(data)
+    if client.opening_day != day:
+        client.openings.clear()
+        client.opening_day = day
     jobs = {}
+    market = {}
     for key, group in (
         ("positions", "futures-usds"),
         ("coin_positions", "futures-coin"),
@@ -302,9 +446,13 @@ def collect(client, now, warnings):
                 row for row in data[key] if number(row.get("positionAmt")) != ZERO
             ]
         for row in data[key] or []:
-            assets.add(row.get("marginAsset", "USDT"))
+            assets.add(row.get("marginAsset") or "USDT")
             symbol = row["symbol"]
-            jobs[f"{group}:{symbol}"] = lambda symbol=symbol, group=group: client.call(
+            name = f"{group}:{symbol}"
+            if name in client.openings:
+                market[name] = client.openings[name]
+                continue
+            jobs[name] = lambda symbol=symbol, group=group: client.call(
                 group,
                 "mark-price-kline-candlestick-data",
                 symbol=symbol,
@@ -315,24 +463,71 @@ def collect(client, now, warnings):
             )
     if data["coin_positions"]:
         jobs["coin_info"] = lambda: client.call("futures-coin", "exchange-information")
-    for asset in assets - IGNORED - {"USDT"}:
-        jobs[asset] = lambda asset=asset: client.call(
-            "spot", "ticker-trading-day", symbol=f"{asset}USDT", time_zone="0:00"
-        )
-    market = parallel(jobs, warnings)
-    market["USDT"] = {"lastPrice": "1", "openPrice": "1", "openTime": day}
-    for key, value in list(market.items()):
-        if value is None or key == "coin_info":
+
+    symbols = sorted(assets - IGNORED - {"USDT"})
+    batches = {}
+    for start in range(0, len(symbols), 100):
+        batch = symbols[start : start + 100]
+        if len(batch) == 1:
             continue
-        valid = (
-            value[0][0] == day
-            if ":" in key and isinstance(value, list) and value
-            else isinstance(value, dict) and value.get("openTime") == day
-        )
+        key = f"现货行情批次{start // 100 + 1}"
+        batches[key] = batch
+        jobs[key] = lambda batch=batch: batch_tickers(client, batch, day)
+
+    market.update(parallel(jobs, warnings))
+    singles = set(symbols)
+    for key, batch in batches.items():
+        rows = market.pop(key)
+        for asset in batch:
+            # 网络错误或限频时不展开成大量单独请求。
+            if rows is None or f"{asset}USDT" in rows:
+                market[asset] = None if rows is None else rows[f"{asset}USDT"]
+                singles.remove(asset)
+    if singles:
+        jobs = {
+            asset: lambda asset=asset: client.call(
+                "spot", "ticker-trading-day", symbol=f"{asset}USDT", time_zone="0:00"
+            )
+            for asset in sorted(singles)
+        }
+        market.update(parallel(jobs, warnings))
+
+    market["USDT"] = {"lastPrice": "1", "openPrice": "1", "openTime": day}
+    validate_market(client, market, day, warnings)
+    return market
+
+
+def validate_market(client, market, day, warnings):
+    for key, value in market.items():
+        if key == "coin_info":
+            if value is not None and (
+                not isinstance(value, dict)
+                or not isinstance(value.get("symbols"), list)
+            ):
+                market[key] = None
+                warnings.append("币本位合约信息结构异常")
+            continue
+        if value is None:
+            continue
+        if ":" in key:
+            valid = (
+                isinstance(value, list)
+                and value
+                and isinstance(value[0], list)
+                and len(value[0]) >= 2
+                and value[0][0] == day
+                and (number(value[0][1]) or ZERO) > ZERO
+            )
+            if valid:
+                client.openings[key] = value
+        else:
+            valid = (
+                valid_ticker(value, day)
+                and value.get("symbol", f"{key}USDT") == f"{key}USDT"
+            )
         if not valid:
             market[key] = None
-            warnings.append(f"{key}：UTC 零点时间戳不匹配或缺失")
-    return data, market
+            warnings.append(f"{key}：UTC 零点时间戳或价格无效")
 
 
 def spot_row(asset, quantity, market):

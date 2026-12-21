@@ -3,12 +3,14 @@
 # dependencies = ["rumps"]
 # ///
 import fcntl
+import logging
 import os
 import shutil
 import signal
 import tempfile
 import threading
 import time
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -51,6 +53,7 @@ from PyObjCTools.AppHelper import callAfter
 from binance_report import (
     ZERO,
     Binance,
+    QueryError,
     collect,
     contract_summary,
     core_data_missing,
@@ -64,6 +67,7 @@ from binance_report import (
 
 REFRESH_MINUTES_OPTIONS = (1, 2, 5, 15, 30, 60)
 DEFAULT_REFRESH_MINUTES = 5
+REFRESH_TIMEOUT = 45
 REFRESH_MINUTES_KEY = "binancePnlRefreshMinutes"
 TITLE_MODES = dict(pnl="今日盈亏", btc="BTC 价格")
 TITLE_MODE_KEY = "binancePnlTitleMode"
@@ -346,22 +350,95 @@ def parent_items(groups):
     return items
 
 
-def headline(*summaries):
-    values = [summary["day"] for summary in summaries]
-    known = total(value for value in values if value is not None)
-    suffix = " ⚠" if None in values else ""
-    return f"₿ {fmt(known, signed=True)}{suffix}"
+def headline(spot, contract):
+    if spot is None and contract is None:
+        return "₿ 未取得 ⚠"
+    if spot is None:
+        return f"₿ 仅合约 {round(contract):,} ⚠"
+    if contract is None:
+        return f"₿ 仅现货 {round(spot):,} ⚠"
+    return f"₿ {round(spot + contract):,}"
+
+
+@dataclass
+class Snapshot:
+    updated_at: datetime
+    groups: tuple
+    titles: dict
+    warnings: list[str]
+
+    def detail_items(self):
+        _, _, overview_summary, _, _ = self.groups[0]
+        value = overview_summary["value"]
+        amount = "未取得" if value is None else f"{value:,.0f} USDT"
+        header = rumps.MenuItem(f"总资产  {amount}")
+        header._menuitem.setAttributedTitle_(
+            attributed(
+                [(BOLD_FONT, [(header.title, NSColor.labelColor())])],
+                paragraph_style([]),
+                False,
+            )
+        )
+
+        parents = parent_items(
+            [(label, summary) for label, _, summary, _, _ in self.groups]
+        )
+        for parent, (_, rows, summary, columns, size_key) in zip(parents, self.groups):
+            parent.add(table_item(rows, summary, columns, size_key))
+        return [header, rumps.separator, *parents]
+
+
+def fetch_snapshot(client):
+    started = datetime.now(UTC)
+    client.deadline = time.monotonic() + REFRESH_TIMEOUT
+    warnings = []
+    try:
+        data, market = collect(client, started, warnings, menubar=True)
+    finally:
+        client.deadline = None
+    if core_data_missing(data):
+        raise QueryError("现货与合约接口均无响应，请检查网络或 binance-cli 配置")
+    if started.date() != datetime.now(UTC).date():
+        raise QueryError("已跨 UTC 零点，需重新刷新")
+
+    spot, contract, funding = daily_breakdown(data, market)
+    overview_rows, summary = overview(data, market)
+    spot_totals = spot_summary(spot)
+    contract_totals = contract_summary(contract, funding)
+    days = (spot_totals["day"], contract_totals["day"])
+    groups = (
+        (
+            "总览",
+            overview_rows,
+            dict(summary, day=total(days)),
+            OVERVIEW_COLUMNS,
+            "value",
+        ),
+        ("现货", spot, spot_totals, SPOT_COLUMNS, "value"),
+        ("合约", contract, contract_totals, CONTRACT_COLUMNS, "notional"),
+    )
+    btc = spot_row("BTC", ZERO, market)
+    for label, value in (
+        ("总资产", summary["value"]),
+        ("现货今日盈亏", days[0]),
+        ("合约今日盈亏", days[1]),
+        ("BTC 价格", btc["price"]),
+    ):
+        if value is None:
+            warnings.append(f"{label}未完整取得")
+    return Snapshot(
+        started, groups, dict(pnl=headline(*days), btc=btc_headline(btc)), warnings
+    )
 
 
 def btc_headline(btc):
     if btc["price"] is None:
         return "₿ ⚠"
-    return f"₿ {number(btc['price'])} {FORMATTERS['percent'](btc['change'])}"
+    return f"₿ {btc['price']:,.0f} {FORMATTERS['percent'](btc['change'])}"
 
 
 def failure_reason(error):
-    # 只有本脚本自己抛的 ValueError 保证不含签名等敏感信息，其余只显示类型
-    detail = str(error) if isinstance(error, ValueError) else type(error).__name__
+    detail = str(error) if isinstance(error, QueryError) else type(error).__name__
     return f"查询失败：{detail}"
 
 
@@ -391,6 +468,7 @@ class PnlApp(rumps.App):
         self.client = client
         self.loading = False
         self.last_report = None
+        self.last_complete = None
         self.click_handler = None
         self.status_menu = None
         self.defaults = NSUserDefaults.standardUserDefaults()
@@ -480,20 +558,20 @@ class PnlApp(rumps.App):
         threading.Thread(target=self.load, daemon=True).start()
 
     def load(self):
+        start = time.monotonic()
         try:
-            warnings = []
-            data, market = collect(self.client, datetime.now(UTC), warnings)
-            if core_data_missing(data):
-                raise ValueError(
-                    "现货与合约接口均无响应，请检查网络或 binance-cli 配置"
-                )
-            result = (
-                *daily_breakdown(data, market),
-                *overview(data, market),
-                spot_row("BTC", ZERO, market),
-                warnings,
+            result = fetch_snapshot(self.client)
+            logging.info(
+                "刷新耗时 %.1fs，数据缺口 %d 项",
+                time.monotonic() - start,
+                len(result.warnings),
             )
         except Exception as error:  # 后台线程异常若不兜住，菜单栏会永远停在加载中
+            logging.error(
+                "刷新失败 %s，耗时 %.1fs",
+                type(error).__name__,
+                time.monotonic() - start,
+            )
             result = error
         callAfter(self.show, result)
 
@@ -503,15 +581,17 @@ class PnlApp(rumps.App):
         self._nsapp.nsstatusitem.setAutosaveName_("binance-pnl")
         self.install_click_handler()
         self.menu.clear()
-        if not isinstance(result, Exception):
-            self.last_report = (result, datetime.now())
-            items = self.report_items(*result, updated_at=self.last_report[1])
-        elif self.last_report is None:
+        if isinstance(result, Exception):
+            items = [rumps.MenuItem(failure_reason(result))]
             self.titles = None
             self.title = "₿ ⚠"
-            items = [rumps.MenuItem(failure_reason(result))]
+            if self.last_report:
+                items.extend(self.report_items(self.last_report, stale=True))
         else:
-            items = self.stale_items(result)
+            self.last_report = result
+            if not result.warnings:
+                self.last_complete = result
+            items = self.report_items(result)
         self.menu = [
             *items,
             rumps.separator,
@@ -521,70 +601,43 @@ class PnlApp(rumps.App):
             rumps.MenuItem("退出", callback=rumps.quit_application, key="q"),
         ]
 
-    def stale_items(self, error):
-        # 网络抖动时保留上次成功的数据，只提示它是旧的，不让整个菜单变空
-        report, updated_at = self.last_report
-        minutes = int((datetime.now() - updated_at).total_seconds() // 60)
-        age = f"{minutes} 分钟前" if minutes else "不到 1 分钟前"
-        items = self.report_items(*report, updated_at=updated_at)
-        # 两种顶栏文字都加 ⚠，切换显示内容后提示不丢
-        self.titles = {
-            mode: title if title.endswith("⚠") else f"{title} ⚠"
-            for mode, title in self.titles.items()
-        }
+    def report_items(self, report, stale=False):
+        items = []
+        now = datetime.now(UTC)
+        updated = report.updated_at.astimezone()
+        self.titles = report.titles.copy()
+        if stale:
+            minutes = max(0, int((now - report.updated_at).total_seconds() // 60))
+            age = f"{minutes} 分钟前" if minutes else "不到 1 分钟前"
+            items.append(rumps.MenuItem(f"以下为 {age}的数据"))
+            if report.updated_at.date() != now.date():
+                self.titles["pnl"] = "₿ 昨日或更早"
+        if stale or report.warnings:
+            self.titles = {
+                mode: title if title.endswith("⚠") else f"{title} ⚠"
+                for mode, title in self.titles.items()
+            }
         self.update_title()
-        return [
-            rumps.MenuItem(f"本次查询失败，以下为 {age}的数据"),
-            rumps.MenuItem(failure_reason(error)),
-            rumps.separator,
-            *items,
-        ]
-
-    def report_items(
-        self,
-        spot,
-        contract,
-        funding,
-        overview_rows,
-        overview_summary,
-        btc,
-        warnings,
-        updated_at,
-    ):
-        detail_groups = (
-            ("现货", spot, spot_summary(spot), SPOT_COLUMNS, "value"),
-            (
-                "合约",
-                contract,
-                contract_summary(contract, funding),
-                CONTRACT_COLUMNS,
-                "notional",
-            ),
+        items.extend(report.detail_items())
+        items.extend(
+            [
+                rumps.separator,
+                rumps.MenuItem(f"查询于 {updated:%m-%d %H:%M:%S}（UTC 0 点起算）"),
+            ]
         )
-        summaries = [summary for _, _, summary, _, _ in detail_groups]
-        self.titles = dict(pnl=headline(*summaries), btc=btc_headline(btc))
-        self.update_title()
-        overview_group = (
-            "总览",
-            overview_rows,
-            dict(overview_summary, day=total(summary["day"] for summary in summaries)),
-            OVERVIEW_COLUMNS,
-            "value",
-        )
-        groups = (overview_group, *detail_groups)
-        parents = parent_items([(label, summary) for label, _, summary, _, _ in groups])
-        for parent, (_, rows, summary, columns, size_key) in zip(parents, groups):
-            parent.add(table_item(rows, summary, columns, size_key))
-        items = [
-            *parents,
-            rumps.separator,
-            rumps.MenuItem(f"更新于 {updated_at:%H:%M:%S}（UTC 0 点起算）"),
-        ]
-        if warnings:
-            gaps = rumps.MenuItem(f"数据缺口 {len(warnings)} 项")
-            for warning in warnings:
+        if report.warnings:
+            gaps = rumps.MenuItem(f"数据缺口 {len(report.warnings)} 项")
+            for warning in report.warnings:
                 gaps.add(rumps.MenuItem(warning, callback=lambda _: None))
             items.append(gaps)
+            if self.last_complete:
+                previous = self.last_complete
+                history = rumps.MenuItem(
+                    f"上次完整数据 {previous.updated_at.astimezone():%m-%d %H:%M:%S}"
+                )
+                for item in previous.detail_items():
+                    history.add(item)
+                items.append(history)
         return items
 
 
@@ -630,7 +683,8 @@ def main():
     if not executable:
         raise SystemExit("未找到 binance-cli，请先安装并激活只读 profile。")
     lock = take_over_running_instance()  # noqa: F841  持有到进程退出
-    PnlApp(Binance(executable)).run()
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
+    PnlApp(Binance(executable, timeout=8)).run()
 
 
 if __name__ == "__main__":
